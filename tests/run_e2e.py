@@ -43,6 +43,8 @@ with sync_playwright() as pw:
 
     def page(width=1600, height=1000):
         ctx = b.new_context(viewport={'width': width, 'height': height}, accept_downloads=True)
+        # these checks are about table play: lookups are agreed to up front (tests/run_privacy.py covers asking)
+        ctx.add_init_script("for (const ns of ['', 'dev_']) localStorage.setItem(ns + 'mnzpm_online_v1', JSON.stringify({ok: true, at: '2026-01-01T00:00:00Z'}))")
         pg = ctx.new_page()
         pg.on('pageerror', lambda e: errors.append(str(e)))
         pg.route('https://api.open5e.com/**', lambda r: r.abort())

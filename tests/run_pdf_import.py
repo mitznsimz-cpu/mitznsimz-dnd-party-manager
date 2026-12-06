@@ -28,6 +28,7 @@ with sync_playwright() as pw:
     ctx = b.new_context(viewport={'width': 1600, 'height': 1000})
     ctx.route('https://cdn.jsdelivr.net/npm/pdfjs-dist@*/build/*', serve_pdfjs)
     ctx.route('https://api.open5e.com/**', lambda r: r.abort())
+    ctx.add_init_script("localStorage.setItem('dev_mnzpm_online_v1', JSON.stringify({ok: false, at: '2026-01-01T00:00:00Z'}))")
     pg = ctx.new_page(); errors = []
     pg.on('pageerror', lambda e: errors.append(str(e)))
     pg.goto((ROOT / 'dev' / 'index.html').as_uri()); pg.wait_for_timeout(300)
@@ -36,6 +37,7 @@ with sync_playwright() as pw:
     pg.click('header [data-act="newcamp"]'); pg.fill('#ncName', 'Imported party')
     with pg.expect_file_chooser() as fc: pg.click('[data-act="newcampfile"]')
     fc.value.set_files([str(s) for s in SHEETS])
+    pg.click('#modal [data-act="pdfyes"]')   # the PDF reader download is asked for first
     pg.wait_for_selector('#modal .dgrp', timeout=30000)
     chars = pg.evaluate('S.characters')
     check(f'{len(SHEETS)} sheets become a campaign', len(chars) == len(SHEETS) and pg.evaluate('S.name') == 'Imported party', [c['name'] for c in chars])

@@ -46,6 +46,7 @@ Everything is stored in your browser (`localStorage`). Nothing is uploaded and t
 | `tools/ddb_harness.mjs` | Runs the app's D&D Beyond parser on PDFs from the command line (development). |
 | `tools/ddb_tables.py` | Older reference parser for D&D Beyond PDF text. |
 | `tests/run_paste_reader.mjs` | Unit checks for the paste reader, run with node against `tests/fixtures/pasted/` (invented items). |
+| `tests/run_privacy.py` | Privacy checks: nothing is fetched until you agree; one-off lookups; the PDF reader asks; fonts built in; the journal stays on screen. |
 | `tests/run_e2e.py` | End-to-end browser tests (Playwright + Chrome) against an anonymised test party. |
 | `tests/run_pdf_import.py` | Browser test of PDF import, using your own sheets in `private/sheets/` (skipped if there are none). |
 | `tests/fixtures/party.json` | The anonymised test party. |
@@ -57,6 +58,7 @@ Everything is stored in your browser (`localStorage`). Nothing is uploaded and t
 ```sh
 python3 tools/build.py          # writes index.html and dev/index.html
 python3 tests/run_e2e.py        # needs: pip install playwright, and Chrome
+python3 tests/run_privacy.py
 node tests/run_paste_reader.mjs
 ```
 
@@ -87,3 +89,14 @@ When an updated sheet is imported, only sheet-owned data changes, and every chan
 ---
 
 ⚔ Created by [MitzNSimz](https://mitznsimz.com): miniatures and tools for Dungeon Masters · [☕ Support on Ko-fi](https://ko-fi.com/mitznsimz)
+
+## Privacy
+
+Everything you enter stays on this device: there are no accounts, and the app sends none of your characters, notes or settings anywhere.
+
+- **Open5e lookups ask first.** Spell, item and condition text comes from Open5e (open5e.com), a third-party service that receives your IP address with each request. The app asks before it ever connects. If you choose *Not now*, it works from your sheets, your notes and anything looked up before, and each pop-up offers a one-off lookup. Change it at any time with **🌐** in the header.
+- **Reading PDFs asks first.** Importing a D&D Beyond PDF needs the free pdf.js reader from jsDelivr (cdn.jsdelivr.net). The app asks before downloading it, once per visit. Your PDF is read on your device and never uploaded.
+- **Fonts are built in.** Cinzel and Crimson Pro are part of the file (SIL Open Font License 1.1, see `LICENSE-FONTS.txt`), so no font service is contacted.
+
+The same approach as the Encounter Tracker (v1.124–v1.125). `tests/run_privacy.py` records every request the page makes and checks all of the above.
+
