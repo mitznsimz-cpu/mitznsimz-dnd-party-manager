@@ -33,7 +33,15 @@ No install, no account. It runs entirely in your browser and keeps everything on
 
 ## Privacy
 
-Everything is stored in your browser (`localStorage`). Nothing is uploaded and there's no server. Spell and item lookups go to the Open5e API. Use **Backup & import → Export everything** now and then: browser storage can be cleared.
+Everything you enter stays on this device: there are no accounts, and the app sends none of your characters, notes or settings anywhere.
+
+- **Open5e lookups ask first.** Spell, item and condition text comes from Open5e (open5e.com), a third-party service that receives your IP address with each request. The app asks before it ever connects. If you choose *Not now*, it works from your sheets, your notes and anything looked up before, and each pop-up offers a one-off lookup. Change it at any time with **🌐** in the header.
+- **Reading PDFs asks first.** Importing a D&D Beyond PDF needs the free pdf.js reader from jsDelivr (cdn.jsdelivr.net). The app asks before downloading it, once per visit. Your PDF is read on your device and never uploaded.
+- **Fonts are built in.** Cinzel and Crimson Pro are part of the file (SIL Open Font License 1.1, see `LICENSE-FONTS.txt`), so no font service is contacted.
+
+The same approach as the Encounter Tracker (v1.124–v1.125). `tests/run_privacy.py` records every request the page makes and checks all of the above.
+
+Everything is stored in your browser (`localStorage`). Use **Backup & import → Export everything** now and then: browser storage can be cleared.
 
 ## Repository layout
 
@@ -88,15 +96,4 @@ When an updated sheet is imported, only sheet-owned data changes, and every chan
 
 ---
 
-⚔ Created by [MitzNSimz](https://mitznsimz.com): miniatures and tools for Dungeon Masters · [☕ Support on Ko-fi](https://ko-fi.com/mitznsimz)
-
-## Privacy
-
-Everything you enter stays on this device: there are no accounts, and the app sends none of your characters, notes or settings anywhere.
-
-- **Open5e lookups ask first.** Spell, item and condition text comes from Open5e (open5e.com), a third-party service that receives your IP address with each request. The app asks before it ever connects. If you choose *Not now*, it works from your sheets, your notes and anything looked up before, and each pop-up offers a one-off lookup. Change it at any time with **🌐** in the header.
-- **Reading PDFs asks first.** Importing a D&D Beyond PDF needs the free pdf.js reader from jsDelivr (cdn.jsdelivr.net). The app asks before downloading it, once per visit. Your PDF is read on your device and never uploaded.
-- **Fonts are built in.** Cinzel and Crimson Pro are part of the file (SIL Open Font License 1.1, see `LICENSE-FONTS.txt`), so no font service is contacted.
-
-The same approach as the Encounter Tracker (v1.124–v1.125). `tests/run_privacy.py` records every request the page makes and checks all of the above.
-
+⚔ Created by [MitzNSimz](https://mitznsimz.co.uk): miniatures and tools for Dungeon Masters · [☕ Support on Ko-fi](https://ko-fi.com/mitznsimz)
