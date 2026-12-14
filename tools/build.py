@@ -9,6 +9,8 @@
       a private build with a party embedded as starter data (keep it out of git)
 """
 import argparse, json, pathlib, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import csp
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / 'src' / 'party_manager.html'
@@ -23,7 +25,7 @@ def build(ns, seed=None):
     html = html.replace(NS_HOOK, f"/*NS*/'{ns}'")
     if seed is not None:
         html = html.replace(SEED_HOOK, json.dumps(seed, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/'))
-    return html
+    return csp.fill(html)   # the policy's script fingerprint, for exactly this text
 
 
 def main():

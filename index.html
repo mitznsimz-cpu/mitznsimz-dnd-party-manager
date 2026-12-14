@@ -2,6 +2,9 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
+<!-- Security release 0.15.0: the browser may run only this page's own script (by fingerprint, filled in by tools/build.py)
+     and pdf.js from its one jsDelivr path, may fetch only Open5e (after you agree) and that reader, and nothing else. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-l4kKyhyQ9CvqdKYfEJBIai3oApnIGvqaLvHygKJCzEo=' https://cdn.jsdelivr.net/npm/pdfjs-dist@6.2.108/build/; worker-src blob: https://cdn.jsdelivr.net/npm/pdfjs-dist@6.2.108/build/; style-src 'unsafe-inline'; img-src 'self' data: blob:; font-src data:; connect-src https://api.open5e.com https://cdn.jsdelivr.net/npm/pdfjs-dist@6.2.108/; manifest-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MitzNSimz Party Manager</title>
 <meta name="theme-color" content="#1E1B16">
@@ -446,12 +449,32 @@ body:not(.home) .honly{display:none!important}
    MitzNSimz Party Manager — prototype
    Single file, vanilla JS, no build. Data lives in localStorage.
    ===================================================================== */
-const APP_VERSION = '0.14.0';
+const APP_VERSION = '0.15.0';
 const STORAGE_NS = /*NS*/'';   // build sets '' for production, 'dev_' for the dev copy
-const K_STATE = STORAGE_NS + 'mnzpm_state_v1';
-const K_IMG   = STORAGE_NS + 'mnzpm_portraits_v1';
-const K_O5E   = STORAGE_NS + 'mnzpm_o5e_cache_v2';   // v2: exact-name matches only (v1 could cache a wrong item)
-const K_UI    = STORAGE_NS + 'mnzpm_ui_v1';
+/* ── STORAGE: this app's own prefix (security release 0.15.0) ──
+   Every mitznsimz-cpu.github.io app shares one address, so they share browser storage.
+   The Encounter Tracker keeps its keys as they are (enc_*, custom_monsters, custom_spells,
+   _parser_payload, their dev_ copies, its IndexedDB and mtz-table-display-* channels);
+   this app never reads, writes or clears those. Everything here lives under partymgr_
+   (partymgr_dev_ for the dev copy). Keys from before 0.15.0 (mnzpm_ / dev_mnzpm_, only
+   ever used by this app) are moved over once, below. */
+const APP_NS = STORAGE_NS ? 'partymgr_dev_' : 'partymgr_';
+const OLD_NS = STORAGE_NS + 'mnzpm_';
+(function moveOldKeys(){
+  try {
+    const old = [];
+    for (let i = 0; i < localStorage.length; i++){ const k = localStorage.key(i); if (k && k.startsWith(OLD_NS)) old.push(k); }
+    old.forEach(k => {
+      const nk = APP_NS + k.slice(OLD_NS.length);
+      if (localStorage.getItem(nk) === null) localStorage.setItem(nk, localStorage.getItem(k));   // never overwrite newer data
+      if (localStorage.getItem(nk) !== null) localStorage.removeItem(k);                          // remove the old copy only once it's safe
+    });
+  } catch(e){ /* storage blocked or full: keep the old keys and try again next time */ }
+})();
+const K_STATE = APP_NS + 'state_v1';
+const K_IMG   = APP_NS + 'portraits_v1';
+const K_O5E   = APP_NS + 'o5e_cache_v2';   // v2: exact-name matches only (v1 could cache a wrong item)
+const K_UI    = APP_NS + 'ui_v1';
 const O5E = 'https://api.open5e.com';
 
 const SEED = /*SEED*/null;
@@ -510,6 +533,197 @@ function copyText(text, what){
     .then(() => toast(`${what} copied to the clipboard`)).catch(() => toast('Copy was blocked by the browser', true));
 }
 
+/* SANITISE START */
+/* =====================================================================
+   UNTRUSTED INPUT (security release 0.15.0, from the Encounter Tracker audit)
+   Everything read from browser storage, a file, a PDF, a paste or Open5e is
+   rebuilt here into the shape the app writes before anything uses it:
+   numbers become finite numbers in range, fixed choices are checked against
+   their lists, ids may only hold letters, digits, - and _, text is a string
+   with a generous cap, pictures must be base64 PNG/JPEG/WebP/GIF the app
+   made itself, and __proto__ / constructor / prototype keys are dropped
+   everywhere. Fields this code doesn't know are kept as plain JSON (so data
+   from older or newer versions isn't lost); nothing renders them.
+   Caps sit far above anything the app's own screens produce.
+   ===================================================================== */
+const SAN = (() => {
+  const BAD_KEY = k => k === '__proto__' || k === 'constructor' || k === 'prototype' || !/^[A-Za-z0-9_$.:\- ]{1,160}$/.test(k);
+  const CAP = {name: 300, short: 2000, text: 200000, list: 5000, depth: 14};
+  /** Plain JSON only: dangerous or odd keys dropped, strings capped, depth limited. */
+  function plain(v, depth = 0){
+    if (v === null || typeof v === 'boolean') return v;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    if (typeof v === 'string') return v.length > CAP.text ? v.slice(0, CAP.text) : v;
+    if (depth > CAP.depth) return null;
+    if (Array.isArray(v)) return v.slice(0, CAP.list).map(x => plain(x, depth + 1));
+    if (typeof v === 'object'){ const o = {}; for (const k of Object.keys(v)) if (!BAD_KEY(k)) o[k] = plain(v[k], depth + 1); return o; }
+    return null;
+  }
+  const obj = v => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  const arr = v => Array.isArray(v) ? v : [];
+  const str = (v, max = CAP.short) => (typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '').slice(0, max);
+  const name = v => str(v, CAP.name).trim();
+  const text = v => str(v, CAP.text);
+  /** A number, or the default; null and '' are blank (not 0). */
+  function num(v, min, max, def = 0, int = true){
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return def;
+    let n = typeof v === 'number' ? v : typeof v === 'string' && /^\s*-?\d+(\.\d+)?\s*$/.test(v) ? +v : NaN;
+    if (!Number.isFinite(n)) return def;
+    if (int) n = Math.round(n);
+    return Math.min(max, Math.max(min, n));
+  }
+  const numOrNull = (v, min, max) => num(v, min, max, null);
+  const bool = v => v === true;
+  const oneOf = (v, list, def) => list.includes(v) ? v : def;
+  const ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
+  const id = (v, fallback) => typeof v === 'string' && ID_RE.test(v) ? v : (slugOf(fallback) || 'x' + Math.random().toString(36).slice(2, 10));
+  const idOrNull = v => typeof v === 'string' && ID_RE.test(v) ? v : null;
+  const slugOf = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 90);
+  const IMG_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+  const okPic = u => typeof u === 'string' && u.length <= 400000 && IMG_RE.test(u);
+  const ABL = ['str','dex','con','int','wis','cha'];
+  const ACTS = ['action','bonus','reaction','special','passive'];
+  const RESETS = ['short','long','dawn','turn','none'];
+  const PROFS = ['none','half','prof','expert','other'];
+  const DIE = v => typeof v === 'string' && /^\d{0,2}d\d{1,3}$/.test(v) ? v : null;
+  /** Rebuild a known record: known fields typed, the rest kept as plain JSON. */
+  const rebuild = (v, known) => Object.assign(plain(obj(v)) || {}, known);
+  const uniq = list => { const seen = new Set(); return list.map(x => { let i = x.id, n = 2; while (seen.has(i)) i = (x.id + '-' + n++).slice(0, 100); seen.add(i); x.id = i; return x; }); };
+
+  function character(v){
+    const c = obj(v), ab = obj(c.abilities), hp = obj(c.hp), ds = obj(c.deathSaves), sk = obj(c.skills), tmp = obj(c.tmp);
+    const has = k => Object.prototype.hasOwnProperty.call(c, k);
+    const opt = {};   // fields rebuilt only when the record has them, so nothing is added to older or hand-made records
+    if (has('level')) opt.level = num(c.level, 1, 30, 1);
+    if (has('xp')) opt.xp = num(c.xp, 0, 1e9, 0);
+    if (has('initiative')) opt.initiative = num(c.initiative, -20, 40, 0);
+    if (has('profBonus')) opt.profBonus = num(c.profBonus, 0, 20, 2);
+    if (has('attacksPerAction')) opt.attacksPerAction = num(c.attacksPerAction, 1, 10, 1);
+    if (has('preparedLimit')) opt.preparedLimit = numOrNull(c.preparedLimit, 0, 200);
+    ['species','background','alignment','size'].forEach(k => { if (has(k)) opt[k] = name(c[k]); });
+    if (has('bonusAttack')) opt.bonusAttack = c.bonusAttack == null ? null : str(c.bonusAttack);
+    if (has('myNotes')) opt.myNotes = text(c.myNotes);
+    ['attacks','spellcasting','senses','classes'].forEach(k => { if (!has(k)) opt[k] = undefined; });
+    const out = rebuild(c, Object.assign({
+      id: id(c.id, c.name), name: name(c.name) || 'Unnamed', ac: num(c.ac, 0, 99, 10), exhaustion: num(c.exhaustion, 0, 10, 0),
+      hp: {current: num(hp.current, 0, 9999, num(hp.max, 0, 9999, 1)), max: num(hp.max, 0, 9999, 1), temp: num(hp.temp, 0, 9999, 0)},
+      deathSaves: Object.assign({successes: num(ds.successes, 0, 3, 0), failures: num(ds.failures, 0, 3, 0)}, ds.stable !== undefined ? {stable: bool(ds.stable)} : {}),
+      conditions: arr(c.conditions).filter(x => typeof x === 'string').map(x => name(x)).filter(Boolean).slice(0, 100),
+      concentration: c.concentration == null ? null : name(c.concentration) || null,
+      abilities: Object.fromEntries(ABL.map(a => { const x = obj(ab[a]); return [a, {score: num(x.score, 0, 99, 10), mod: num(x.mod, -10, 20, 0), save: num(x.save, -20, 40, 0), saveProf: bool(x.saveProf)}]; })),
+      skills: Object.fromEntries(Object.keys(sk).filter(k => !BAD_KEY(k)).map(k => { const x = obj(sk[k]); return [k, {ability: oneOf(x.ability, ABL, 'dex'), mod: num(x.mod, -20, 40, 0), prof: oneOf(x.prof, PROFS, 'none')}]; })),
+      passive: Object.fromEntries(Object.entries(obj(c.passive)).filter(([k]) => !BAD_KEY(k)).map(([k, x]) => [k, num(x, 0, 99, 10)])),
+      speed: Object.fromEntries(Object.entries(obj(c.speed)).filter(([k]) => !BAD_KEY(k)).map(([k, x]) => [k, num(x, 0, 999, 0)])),
+      classes: arr(c.classes).slice(0, 20).map(k => rebuild(k, Object.assign({name: name(obj(k).name), level: num(obj(k).level, 0, 30, 1)}, obj(k).subclass !== undefined ? {subclass: name(obj(k).subclass)} : {}))),
+      attacks: arr(c.attacks).slice(0, 200).map(a => rebuild(a, {name: name(obj(a).name), hit: str(obj(a).hit, 100), damage: str(obj(a).damage, 500), notes: text(obj(a).notes)})),
+      spellcasting: arr(c.spellcasting).slice(0, 20).map(s => rebuild(s, {class: name(obj(s).class), ability: oneOf(obj(s).ability, ABL, 'int'), attack: num(obj(s).attack, -20, 40, 0), dc: num(obj(s).dc, 0, 60, 10)})),
+      spellSlots: arr(c.spellSlots).slice(0, 9).map(s => ({level: num(obj(s).level, 1, 9, 1), max: num(obj(s).max, 0, 99, 0), used: num(obj(s).used, 0, 99, 0)})),
+      pactSlots: c.pactSlots && typeof c.pactSlots === 'object' ? rebuild(c.pactSlots, {level: num(c.pactSlots.level, 1, 9, 1), max: num(c.pactSlots.max, 0, 99, 0), used: num(c.pactSlots.used, 0, 99, 0), reset: oneOf(c.pactSlots.reset, RESETS, 'short')}) : null,
+      hitDice: arr(c.hitDice).slice(0, 20).map(h => ({die: DIE(obj(h).die) || 'd8', max: num(obj(h).max, 0, 99, 1), used: num(obj(h).used, 0, 99, 0)})),
+      resources: uniq(arr(c.resources).slice(0, 500).map(r => rebuild(r, {id: id(obj(r).id, obj(r).name), name: name(obj(r).name), max: numOrNull(obj(r).max, 0, 9999), used: num(obj(r).used, 0, 9999, 0),
+        reset: oneOf(obj(r).reset, RESETS, 'long'), die: DIE(obj(r).die), notes: text(obj(r).notes)}))),
+      features: uniq(arr(c.features).slice(0, 1000).map(f => feature(f))),
+      spells: uniq(arr(c.spells).slice(0, 2000).map(s => spell(s))),
+      inventory: uniq(arr(c.inventory).slice(0, 2000).map(i => item(i))),
+      senses: arr(c.senses).slice(0, 50).map(x => str(x, 300)),
+    }, opt));
+    Object.keys(out).forEach(k => { if (out[k] === undefined) delete out[k]; });
+    if (c.dead === true) out.dead = true; else delete out.dead;
+    if (c.heroicInspiration !== undefined) out.heroicInspiration = bool(c.heroicInspiration);
+    if (c.tmp && typeof c.tmp === 'object'){ const t = {};
+      if ('ac' in tmp) t.ac = numOrNull(tmp.ac, 0, 99); if ('acNote' in tmp) t.acNote = name(tmp.acNote); if ('acLong' in tmp) t.acLong = tmp.acLong !== false;
+      if ('hpMax' in tmp) t.hpMax = numOrNull(tmp.hpMax, 1, 9999); if ('hpMaxNote' in tmp) t.hpMaxNote = name(tmp.hpMaxNote); if ('hpMaxLong' in tmp) t.hpMaxLong = tmp.hpMaxLong !== false;
+      out.tmp = t; }
+    else delete out.tmp;
+    if (c.coins && typeof c.coins === 'object') out.coins = purse(c.coins);
+    if (c.notes && typeof c.notes === 'object') out.notes = Object.fromEntries(Object.entries(c.notes).filter(([k]) => !BAD_KEY(k)).map(([k, x]) => [k, text(x)]));
+    ['proficiencies'].forEach(k => { if (c[k] && typeof c[k] === 'object') out[k] = Object.fromEntries(Object.entries(c[k]).filter(([n]) => !BAD_KEY(n)).map(([n, x]) => [n, text(x)])); });
+    if (c.defenses && typeof c.defenses === 'object') out.defenses = Object.fromEntries(Object.entries(c.defenses).filter(([k]) => !BAD_KEY(k)).map(([k, x]) => [k, arr(x).map(y => str(y, 500))]));
+    out.hp.current = Math.min(out.hp.current, Math.max(out.hp.max, out.tmp && out.tmp.hpMax || 0));
+    return out;
+  }
+  function feature(v){
+    const f = obj(v), e = obj(f.effect);
+    const out = rebuild(f, {id: id(f.id, f.name), name: name(f.name), act: oneOf(f.act, ACTS, 'passive'), text: text(f.text)});
+    if (f.src !== undefined) out.src = name(f.src); if (f.ref !== undefined) out.ref = str(f.ref, 300);
+    delete out.res; if (idOrNull(f.res)) out.res = f.res;   // an empty link is no link (as the merge compares it)
+    if (f.effect && typeof f.effect === 'object') out.effect = e.type === 'heal' ? {type: 'heal', die: DIE(e.die) || '1d8', bonus: num(e.bonus, -50, 200, 0)} : e.type === 'temp' ? {type: 'temp', amount: num(e.amount, 0, 999, 0)} : undefined;
+    if (out.effect === undefined) delete out.effect;
+    return out;
+  }
+  function spell(v){
+    const s = obj(v);
+    return rebuild(s, {id: id(s.id, s.name + '-' + (s.source || '')), name: name(s.name), level: num(s.level, 0, 9, 0), source: name(s.source), time: str(s.time, 100), range: str(s.range, 200),
+      duration: str(s.duration, 200), components: str(s.components, 500), saveAtk: str(s.saveAtk, 100), ref: str(s.ref, 300), notes: text(s.notes),
+      concentration: bool(s.concentration), ritual: bool(s.ritual), alwaysPrepared: bool(s.alwaysPrepared), prepared: s.prepared == null ? null : bool(s.prepared),
+      ...(s.desc !== undefined ? {desc: text(s.desc)} : {}), ...(s.open5eKey !== undefined ? {open5eKey: s.open5eKey == null ? null : str(s.open5eKey, 200)} : {})});
+  }
+  function item(v){
+    const i = obj(v);
+    const out = rebuild(i, {id: id(i.id, i.name), name: name(i.name) || 'Item', qty: num(i.qty, 0, 999999, 1), weight: i.weight == null ? null : str(i.weight, 50),
+      magic: bool(i.magic), attuned: bool(i.attuned), consumable: bool(i.consumable), notes: text(i.notes),
+      actions: uniq(arr(i.actions).slice(0, 200).map(a => { const x = obj(a); const o = rebuild(x, {id: id(x.id, x.name), name: name(x.name), act: oneOf(x.act, ACTS, 'action'), text: text(x.text)});
+        if (x.res !== undefined) o.res = idOrNull(x.res) || undefined; if (o.res === undefined) delete o.res;
+        if (x.cost !== undefined) o.cost = num(x.cost, 1, 99, 1); return o; }))});
+    if (i.desc !== undefined) out.desc = text(i.desc);
+    if (i.res !== undefined){ out.res = idOrNull(i.res); if (!out.res) delete out.res; }
+    if (i.open5eKey !== undefined) out.open5eKey = i.open5eKey == null ? null : str(i.open5eKey, 200);
+    return out;
+  }
+  const purse = v => Object.fromEntries(['pp','gp','ep','sp','cp'].map(k => [k, num(obj(v)[k], -1e9, 1e9, 0)]));
+  function logEntry(v){
+    const e = obj(v);
+    const out = {id: id(e.id), ts: num(e.ts, 0, 1e14, 0), session: num(e.session, 1, 99999, 1), round: numOrNull(e.round, 0, 99999),
+      chars: arr(e.chars).map(idOrNull).filter(Boolean).slice(0, 50), text: text(e.text), star: bool(e.star)};
+    if (e.auto === true) out.auto = true;
+    if (e.tags) out.tags = arr(e.tags).map(x => name(x)).filter(Boolean).slice(0, 50);
+    if (e.kind) out.kind = name(e.kind);
+    return out;
+  }
+  /** A whole campaign. */
+  function state(v){
+    const s = obj(v);
+    return rebuild(s, {schema: str(s.schema, 50) || 'mnz-party/1', name: name(s.name) || 'Campaign', ruleset: oneOf(String(s.ruleset), ['2014','2024'], '2014'),
+      characters: uniq(arr(s.characters).slice(0, 200).map(character)), purse: purse(s.purse), sharedNotes: text(s.sharedNotes),
+      log: arr(s.log).slice(0, 100000).map(logEntry), session: num(s.session, 1, 99999, 1), appVersion: str(s.appVersion, 20),
+      ...(s.customConds !== undefined ? {customConds: arr(s.customConds).map(x => name(x)).filter(Boolean).slice(0, 50)} : {})});
+  }
+  /** Portraits: only pictures the app could have made, keyed by character id. */
+  const portraits = v => Object.fromEntries(Object.entries(obj(v)).filter(([k, u]) => ID_RE.test(k) && okPic(u)));
+  function index(v){
+    const x = obj(v);
+    const list = arr(x.list).slice(0, 1000).map(e => { const o = {id: id(obj(e).id), name: name(obj(e).name) || 'Campaign', created: num(obj(e).created, 0, 1e14, 0), updated: num(obj(e).updated, 0, 1e14, 0)};
+      if (obj(e).deleted) o.deleted = num(obj(e).deleted, 0, 1e14, Date.now()); return o; });
+    return {list, current: idOrNull(x.current)};
+  }
+  /** Per-campaign view state: maps of id -> boolean or a short choice. */
+  function uiState(v){
+    const x = obj(v), map = (m, f) => Object.fromEntries(Object.entries(obj(m)).filter(([k]) => !BAD_KEY(k)).map(([k, y]) => [k, f(y)]));
+    const out = {};
+    if (x.open) out.open = map(x.open, bool);
+    if (x.collapsed) out.collapsed = map(x.collapsed, bool);
+    if (x.spellView) out.spellView = map(x.spellView, y => oneOf(y, ['all','prepared','conc'], 'all'));
+    if (x.invView) out.invView = map(x.invView, y => oneOf(y, ['all','magic','consumable'], 'all'));
+    if (x.journalTab) out.journalTab = oneOf(x.journalTab, ['log','shared'], 'log');
+    return out;
+  }
+  /** Device-wide layout: numbers only. */
+  function layout(v){
+    const x = obj(v), pt = p => p && typeof p === 'object' ? {left: num(p.left, -1e5, 1e5, 0), top: num(p.top, -1e5, 1e5, 0)} : null;
+    const out = {};
+    if (x.sbMode) out.sbMode = oneOf(x.sbMode, ['auto','side','below'], 'auto');
+    if (x.popPos) out.popPos = pt(x.popPos);
+    if (x.journal && typeof x.journal === 'object'){ const j = x.journal, o = out.journal = {};
+      if ('open' in j) o.open = bool(j.open); if ('min' in j) o.min = bool(j.min); if ('pos' in j) o.pos = pt(j.pos); if ('auto' in j) o.auto = j.auto !== false;
+      if ('w' in j) o.w = num(j.w, 200, 4000, 420); if ('h' in j) o.h = num(j.h, 120, 4000, 560); }
+    return out;
+  }
+  /** Open5e replies and the cache of them: plain JSON with text capped. */
+  const o5 = v => plain(v);
+  return {state, character, portraits, index, uiState, layout, o5, plain, okPic, logEntry, num, name, text, idOrNull, BAD_KEY};
+})();
+/* SANITISE END */
+
 /* =====================================================================
    STATE
    ===================================================================== */
@@ -517,25 +731,29 @@ let S, P = {};          // S = party state, P = portraits {charId: dataURL}
 const UI = {open:{}, collapsed:{}, spellView:{}, invView:{}, journalTab:'log', sbMode:'auto', tags:[], round:'', modal:null};
 const undoStack = [];
 /* ---------- storage: an index of campaigns, then one state + one portrait key per campaign ---------- */
-const K_INDEX = STORAGE_NS + 'mnzpm_index_v1';
-const kState = id => STORAGE_NS + 'mnzpm_c_' + id;
-const kImg   = id => STORAGE_NS + 'mnzpm_img_' + id;
+const K_INDEX = APP_NS + 'index_v1';
+const kState = id => APP_NS + 'c_' + id;
+const kImg   = id => APP_NS + 'img_' + id;
 const kUI    = id => K_UI + '_' + id;
 let IDX = {list:[], current:null};
 let VIEW = 'home';
 function lsGet(k, d){ try { const r = localStorage.getItem(k); return r ? JSON.parse(r) : d; } catch(e){ return d; } }
 function lsSet(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch(e){ toast('Could not save: browser storage is full. Export a backup.', true); return false; } }
 function saveIndex(){ lsSet(K_INDEX, IDX); }
+/** Everything read back from storage is rebuilt first: another page on this address could have written it. */
+const loadState = id => { const st = lsGet(kState(id), null); return st && typeof st === 'object' ? SAN.state(st) : null; };
+const loadImgs = id => SAN.portraits(lsGet(kImg(id), {}));
+const picOf = (img, id) => { const u = img && img[id]; return SAN.okPic(u) ? u : null; };   // checked again at every render
 const campById = id => IDX.list.find(x => x.id === id);
 function loadUI(id){
   Object.assign(UI, {open:{}, collapsed:{}, spellView:{}, invView:{}, journalTab:'log'});
-  const g = lsGet(K_UI, {}); if (g.sbMode) UI.sbMode = g.sbMode;     // layout choice is global
-  Object.assign(UI, lsGet(kUI(id), {}), {modal:null, tags:[]});
+  const g = SAN.layout(lsGet(K_UI, {})); if (g.sbMode) UI.sbMode = g.sbMode;     // layout choice is global
+  Object.assign(UI, SAN.uiState(lsGet(kUI(id), {})), {modal:null, tags:[]});
 }
 function saveUI(){
   if (!IDX.current) return;
   lsSet(kUI(IDX.current), {open:UI.open, collapsed:UI.collapsed, spellView:UI.spellView, invView:UI.invView, journalTab:UI.journalTab});
-  lsSet(K_UI, Object.assign(lsGet(K_UI, {}) || {}, {sbMode: UI.sbMode}));   // keep the other device-wide layout keys
+  lsSet(K_UI, Object.assign(SAN.layout(lsGet(K_UI, {})), {sbMode: UI.sbMode}));   // keep the other device-wide layout keys
 }
 
 function normaliseChar(c){
@@ -555,6 +773,9 @@ function normaliseChar(c){
   c.features = (c.features||[]).map(f => Object.assign({id: slug(f.name), act:'passive', src:''}, f));
   c.spellSlots = (c.spellSlots||[]).map(s => Object.assign({used:0}, s));
   c.hitDice = (c.hitDice||[]).map(h => Object.assign({used:0}, h));
+  ['attacks','spellcasting','senses','classes'].forEach(k => { if (!Array.isArray(c[k])) c[k] = []; });   // a hand-made character file may leave these out
+  if (!c.abilities) c.abilities = {}; ABILS.forEach(a => { if (!c.abilities[a]) c.abilities[a] = {score:10, mod:0, save:0, saveProf:false}; });
+  if (!c.skills) c.skills = {};
   return c;
 }
 function fromSeed(seed){
@@ -583,12 +804,12 @@ function upgrade(){
   S.appVersion = APP_VERSION; save();
 }
 /* ---------- appearance: Night/Day, accent and font, the same choices as the Encounter Tracker ---------- */
-const K_LOOK = STORAGE_NS + 'mnzpm_look_v1';
+const K_LOOK = APP_NS + 'look_v1';
 const ACCENTS = [['gold','#c9a84c','Gold (default)'],['red','#e07a6a','Red'],['blue','#6aa6d8','Blue'],['green','#6ab86a','Green'],['purple','#b486dc','Purple'],['silver','#c2cad2','Silver']];
 let LOOK = {theme:'dark', accent:'gold', font:'default', size:1.1};
 const SIZES = [[1, 'Standard'], [1.1, 'Large'], [1.2, 'Larger'], [1.35, 'Largest']];
 function loadLook(){
-  const saved = lsGet(K_LOOK, {}) || {};
+  const raw = lsGet(K_LOOK, {}) || {}, saved = {accent: raw.accent, font: raw.font === 'legible' ? 'legible' : 'default', size: raw.size, theme: raw.theme};
   // a saved choice wins; otherwise follow the device's light/dark setting on first visit
   const theme = saved.theme === 'light' || saved.theme === 'dark' ? saved.theme
     : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
@@ -623,25 +844,26 @@ function appearanceModal(){
 const emptyState = name => ({schema:'mnz-party/1', name: name || 'New campaign', ruleset:'2014', characters:[], purse:{pp:0,gp:0,ep:0,sp:0,cp:0}, sharedNotes:'', log:[], session:1, appVersion:APP_VERSION});
 /** First run of 0.4: the single saved party (or the seed) becomes the first campaign. Old keys stay as a safety copy. */
 function bootStorage(){
-  IDX = lsGet(K_INDEX, null);
-  if (IDX) return;
+  const saved = lsGet(K_INDEX, null);
+  if (saved){ IDX = SAN.index(saved); return; }
   IDX = {list:[], current:null};
-  let st = lsGet(K_STATE, null); const img = lsGet(K_IMG, {});
+  let st = lsGet(K_STATE, null); const img = SAN.portraits(lsGet(K_IMG, {}));
+  if (st) st = SAN.state(st);
   if (!st && SEED) st = fromSeed(SEED);
   if (st){
     const id = 'c' + uid();
     if (!st.name || st.name === 'Party') st.name = 'My campaign';
     lsSet(kState(id), st); lsSet(kImg(id), img);
-    const oldUI = lsGet(K_UI, null); if (oldUI) lsSet(kUI(id), oldUI);
+    const oldUI = lsGet(K_UI, null); if (oldUI) lsSet(kUI(id), SAN.uiState(oldUI));
     IDX.list.push({id, name: st.name, created: Date.now(), updated: Date.now()});
     IDX.current = id;
   }
   saveIndex();
 }
 function openCampaign(id){
-  const st = lsGet(kState(id), null);
+  const st = loadState(id);
   if (!st){ toast('That campaign\'s data is missing', true); return; }
-  S = st; P = lsGet(kImg(id), {}); IDX.current = id; saveIndex();
+  S = st; P = loadImgs(id); IDX.current = id; saveIndex();
   undoStack.length = 0; loadUI(id); upgrade(); VIEW = 'party'; closeModal(); window.scrollTo(0,0); $('#journal').innerHTML = ''; renderAll();
 }
 function goHome(){ flushSave(); VIEW = 'home'; closeModal(); window.scrollTo(0,0); renderAll(); }
@@ -764,9 +986,9 @@ function longRestChar(c){
    RENDER — shared bits
    ===================================================================== */
 function portraitHTML(c){
-  const img = P[c.id];
+  const img = picOf(P, c.id);
   return `<button class="portrait" data-act="portrait" data-cid="${c.id}" title="Click to upload a portrait"
-    ${img ? `style="background-image:url('${img}')"` : ''}>${img ? '' : esc(initials(c.name))}</button>`;
+    ${img ? `style="background-image:url('${img}')"` : ''}>${img ? '' : esc(initials(c.name))}</button>`;   // img passed SAN.okPic: base64 only, no quotes or brackets
 }
 /** Pips for any counter {max, used}. kind = slot|res; ref identifies it. */
 function pipsHTML(c, obj, kind, ref){
@@ -1040,8 +1262,8 @@ function renderDock(side){
    CAMPAIGNS HOME
    ===================================================================== */
 function campCard(e){
-  const st = lsGet(kState(e.id), null) || emptyState(e.name), img = lsGet(kImg(e.id), {});
-  const faces = st.characters.map(c => `<span class="face"><span class="portrait" ${img[c.id] ? `style="background-image:url('${img[c.id]}')"` : ''}>${img[c.id] ? '' : esc(initials(c.name))}</span>${esc(c.name.split(' ')[0])} <span class="dim">${esc(c.classes.map(k => k.name.slice(0,3) + ' ' + k.level).join('/'))}</span></span>`).join('');
+  const st = loadState(e.id) || emptyState(e.name), img = loadImgs(e.id);
+  const faces = st.characters.map(c => `<span class="face"><span class="portrait" ${picOf(img, c.id) ? `style="background-image:url('${picOf(img, c.id)}')"` : ''}>${picOf(img, c.id) ? '' : esc(initials(c.name))}</span>${esc(c.name.split(' ')[0])} <span class="dim">${esc(c.classes.map(k => k.name.slice(0,3) + ' ' + k.level).join('/'))}</span></span>`).join('');
   const when = e.updated ? new Date(e.updated).toLocaleDateString(undefined, {day:'numeric', month:'short', year:'numeric'}) : '';
   const acts = e.deleted
     ? `<button class="small" data-act="camprestore" data-id="${e.id}">Restore</button><button class="small b-dmg" data-act="camppurge" data-id="${e.id}">Delete forever</button>`
@@ -1067,7 +1289,7 @@ function renderHome(){
 }
 /** Every character in every other campaign, for the copy pickers. */
 function allOtherChars(exceptId){
-  return IDX.list.filter(e => e.id !== exceptId && !e.deleted).flatMap(e => { const st = lsGet(kState(e.id), null);
+  return IDX.list.filter(e => e.id !== exceptId && !e.deleted).flatMap(e => { const st = loadState(e.id);
     return st ? st.characters.map(c => ({camp: e, c})) : []; });
 }
 /** A fresh copy for another campaign: same build, notes and homebrew; session state reset. */
@@ -1095,17 +1317,19 @@ function newCampModal(){
 function createCampaign(st, portraits){
   const id = 'c' + uid();
   st.name = st.name || 'New campaign'; st.appVersion = st.appVersion || APP_VERSION;
-  lsSet(kState(id), st); lsSet(kImg(id), portraits || {});
+  st = SAN.state(st); lsSet(kState(id), st); lsSet(kImg(id), SAN.portraits(portraits));
   IDX.list.push({id, name: st.name, created: Date.now(), updated: Date.now()}); saveIndex();
   return id;
 }
 /** Whatever file was picked becomes a campaign state: a campaign export, an old backup, a party file, or one character. */
-function stateFromFile(d, name){
-  if (d.campaign && d.campaign.characters) return {st: d.campaign, portraits: d.portraits || {}};
-  const portraits = d.portraits || {}; d = Object.assign({}, d); delete d.portraits;
-  if (d.characters && d.purse) return {st: d, portraits};
-  if (d.characters){ const st = fromSeed(d); if (name) st.name = name; return {st, portraits}; }
-  if (d.abilities && d.name) return {st: fromSeed({name: name || 'New campaign', characters:[d]}), portraits};
+function stateFromFile(raw, name){
+  // a file is untrusted: plain JSON only (no __proto__ tricks), then rebuilt into the app's own shape
+  const d = SAN.plain(raw); if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+  const portraits = SAN.portraits(d.portraits);
+  if (d.campaign && Array.isArray(d.campaign.characters)) return {st: SAN.state(d.campaign), portraits};
+  if (Array.isArray(d.characters) && d.purse) return {st: SAN.state(d), portraits};
+  if (Array.isArray(d.characters)){ const st = SAN.state(fromSeed(SAN.state(d))); if (name) st.name = SAN.name(name); return {st, portraits}; }
+  if (d.abilities && d.name) return {st: SAN.state(fromSeed({name: name || 'New campaign', characters:[SAN.character(d)]})), portraits};
   return null;
 }
 function campRenameModal(id){
@@ -1117,7 +1341,7 @@ function homeDataModal(){
   openModal(() => `${mhead('Backup &amp; import')}<div class="mbody"><div class="list">
       <button data-act="exportall" style="text-align:left"><b>Export everything</b><div class="small muted">All campaigns, journals and portraits in one .json file.</div></button>
       <button data-act="importcamp" style="text-align:left"><b>Import a campaign or backup</b><div class="small muted">A campaign export, an "everything" backup, a party file or a single character. Added alongside your campaigns; nothing is overwritten.</div></button>
-    </div><div class="small dim" style="margin-top:10px">Version ${APP_VERSION} · storage namespace "${STORAGE_NS || 'prod'}"</div></div>`);
+    </div><div class="small dim" style="margin-top:10px">Version ${APP_VERSION} · storage prefix "${APP_NS}"</div></div>`);
 }
 
 /* =====================================================================
@@ -1318,8 +1542,8 @@ function makeDraggable(el, handleSel, opts){
   // a position chosen on a big window must not strand the panel on a smaller one
   window.addEventListener('resize', () => { if (el.classList.contains('moved')){ const r = el.getBoundingClientRect(); placeAt(el, {left: r.left, top: r.top}); } });
 }
-const UIG = lsGet(K_UI, {}) || {};           // device-wide layout: where pop-ups and the journal sit
-function saveUIG(){ lsSet(K_UI, Object.assign(lsGet(K_UI, {}) || {}, {popPos: UIG.popPos || null, journal: UIG.journal || null})); }
+const UIG = SAN.layout(lsGet(K_UI, {}));           // device-wide layout: where pop-ups and the journal sit
+function saveUIG(){ lsSet(K_UI, Object.assign(SAN.layout(lsGet(K_UI, {})), {popPos: UIG.popPos || null, journal: UIG.journal || null})); }
 makeDraggable($('#modal'), '.mhead', {enabled: () => $('#scrim').classList.contains('float'), onMove: pos => { UIG.popPos = pos; saveUIG(); }});
 
 function openModal(renderFn, wide, opts){
@@ -1794,7 +2018,7 @@ function dataModal(){
       <button data-act="copyJson" style="text-align:left"><b>Copy this campaign to the clipboard</b><div class="small muted">For where downloads are blocked.</div></button>
       <button data-act="restoreJson" style="text-align:left"><b>Restore this campaign from a backup</b><div class="small muted">Replace this campaign with a backup file (undo available).</div></button>
       <button data-act="rename" style="text-align:left"><b>Rename campaign</b></button>
-    </div><div class="small dim" style="margin-top:10px">Version ${APP_VERSION} · storage namespace "${STORAGE_NS || 'prod'}"</div></div>`);
+    </div><div class="small dim" style="margin-top:10px">Version ${APP_VERSION} · storage prefix "${APP_NS}"</div></div>`);
 }
 function renameModal(){
   openModal(() => `${mhead('Rename campaign')}<div class="mbody"><input id="pname" style="width:100%" value="${esc(S.name||'')}"></div>
@@ -1814,7 +2038,7 @@ const SCALARS = [['level','Level'],['xp','XP'],['species','Species'],['backgroun
   ['passive.perception','Passive Perception'],['passive.insight','Passive Insight'],['passive.investigation','Passive Investigation']];
 const getp = (o, p) => p.split('.').reduce((x,k) => x == null ? x : x[k], o);
 function setp(o, p, v){ const ks = p.split('.'); const last = ks.pop(); ks.reduce((x,k) => x[k] = x[k] || {}, o)[last] = v; }
-const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+const same = (a,b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);   // missing and blank are the same thing
 function diffChar(old, nu){
   const ch = [];
   const add = (group, label, html, apply, def = true) => ch.push({id: uid(), group, label, html, apply, def});
@@ -1886,16 +2110,18 @@ function importReport(data, title){
     <div class="small dim" style="margin-top:8px">The party purse holds everyone's coins added together. Homebrew item rules don't come through from D&amp;D Beyond: open an item and use ✎ Edit to add them.</div></div>
     <div class="mfoot"><button class="pri" data-act="mclose">Done</button></div>`, true);
 }
-function startMerge(data, targetId){
-  if (data.campaign) data = data.campaign;
-  const warnings = data.warnings || {};
-  const incoming = (data.characters ? data.characters : [data]).slice();
+function startMerge(raw, targetId){
+  let data = SAN.plain(raw); if (!data || typeof data !== 'object') return toast('Nothing in that file looked like a character', true);
+  if (data.campaign && typeof data.campaign === 'object') data = data.campaign;
+  const warnings = data.warnings && typeof data.warnings === 'object' ? data.warnings : {};
+  const incoming = (Array.isArray(data.characters) ? data.characters : [data]).filter(x => x && typeof x === 'object').map(SAN.character);
   if (targetId && incoming.length > 1){ const t = charById(targetId); const hit = incoming.filter(c => c.id === targetId || c.name === t.name); if (hit.length) incoming.splice(0, incoming.length, ...hit); }
   const plan = incoming.map(nu => {
     nu = normaliseChar(clone(nu));
     const old = (targetId && incoming.length === 1 ? charById(targetId) : null) || S.characters.find(c => c.id === nu.id) || S.characters.find(c => c.name === nu.name);
     if (!old) nu.id = uniqueId(S, nu.id || slug(nu.name));
-    return {nu, old, changes: old ? diffChar(old, nu) : [], warnings: warnings[nu.id] || warnings[slug(nu.name)] || []};
+    const w = warnings[nu.id] || warnings[slug(nu.name)];
+    return {nu, old, changes: old ? diffChar(old, nu) : [], warnings: Array.isArray(w) ? w.map(x => SAN.name(String(x))) : []};
   });
   pendingMerge = plan;
   openModal(() => {
@@ -1934,7 +2160,7 @@ function applyMerge(){
    OPEN5E LOOKUPS
    ===================================================================== */
 let O5 = {};
-try { O5 = JSON.parse(localStorage.getItem(K_O5E) || '{}'); localStorage.removeItem(STORAGE_NS + 'mnzpm_o5e_cache_v1'); } catch(e){}
+try { O5 = SAN.o5(JSON.parse(localStorage.getItem(K_O5E) || '{}')) || {}; localStorage.removeItem(APP_NS + 'o5e_cache_v1'); } catch(e){}
 function o5Save(){ try { localStorage.setItem(K_O5E, JSON.stringify(O5)); } catch(e){ O5 = {}; } }
 /* ── ONLINE LOOKUPS: ASK FIRST (v0.14.0, as in the Encounter Tracker v1.124) ──
    The app connects to nothing until the person agrees. Its one outside service is
@@ -1946,7 +2172,7 @@ function o5Save(){ try { localStorage.setItem(K_O5E, JSON.stringify(O5)); } catc
    🌐 in the header changes it at any time. Escape leaves it undecided.
    Reading a D&D Beyond PDF needs the pdf.js reader from jsDelivr: that asks
    separately, each visit, when a PDF is picked. */
-const K_ONLINE = STORAGE_NS + 'mnzpm_online_v1', OFF = 'Online lookups are off';
+const K_ONLINE = APP_NS + 'online_v1', OFF = 'Online lookups are off';
 function onlineConsent(){ const v = lsGet(K_ONLINE, null); return v && typeof v.ok === 'boolean' ? v : null; }
 const onlineAllowed = () => { const v = onlineConsent(); return !!(v && v.ok); };
 let ONCE = false;   // the one-off lookup the person just asked for; cleared when that lookup finishes
@@ -1987,7 +2213,8 @@ function askPdfReader(){
 }
 async function o5Get(path){
   if (!onlineOk()) throw new Error(OFF);
-  const r = await fetch(O5E + path, {headers:{Accept:'application/json'}}); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }
+  if (!/^\/v[12]\/[A-Za-z0-9_\-\/]*\/?(\?[^\s#]*)?$/.test(path)) throw new Error('bad lookup');   // only Open5e's own API paths
+  const r = await fetch(O5E + path, {headers:{Accept:'application/json'}}); if (!r.ok) throw new Error('HTTP ' + r.status); return SAN.o5(await r.json()); }   // an outside reply: plain JSON, text capped
 const docKey = r => (r && (r.document && (r.document.key || r.document.slug))) || (r && r.document__slug) || '';
 function pick(results){
   if (!results || !results.length) return null;
@@ -2081,7 +2308,7 @@ function refBodyHTML(){
   return `<div class="list">${REF.results.map((r, i) => `<div class="li"><div class="nm" data-act="refpick" data-v="${i}">${esc(r.name)}<div class="meta">${esc(refSub(r))}</div></div></div>`).join('')}</div>`;
 }
 function refSub(r){
-  if (REF.kind === 'spell'){ const lv = r.level ?? r.level_int; const school = r.school && (r.school.name || r.school) || '';
+  if (REF.kind === 'spell'){ const lv = SAN.num(r.level ?? r.level_int, 0, 9, null); const school = r.school && (r.school.name || r.school) || '';
     return [lv ? ORD(lv) + ' level' : lv === 0 ? 'Cantrip' : '', school, docLabel(r)].filter(Boolean).join(' · '); }
   const rar = r.rarity && (r.rarity.name || r.rarity) || '', cat = r.category && (r.category.name || r.category) || r.type || '';
   return [cat, rar, docLabel(r)].filter(Boolean).join(' · ');
@@ -2119,7 +2346,7 @@ function refDetailHTML(){
   if (REF.kind === 'cond') return `${back}<div class="desc"><p>${esc(COND_RULES[d.name] || '')}</p></div>
     ${d.name === 'Exhaustion' ? '<p class="small muted">Set a character’s exhaustion level from the condition button on their card.</p>' : `<h3>Apply to</h3><div class="row">${chars.map(c => `<button class="small ${c.conditions.includes(d.name) ? 'on' : ''}" data-act="togcond" data-cid="${c.id}" data-v="${esc(d.name)}">${c.conditions.includes(d.name) ? '✓ ' : ''}${esc(c.name.split(' ')[0])}</button>`).join('')}</div>`}`;
   const has = c => REF.kind === 'spell' ? c.spells.some(s => sameName(s.name, d.name)) : c.inventory.some(i => sameName(i.name, d.name));
-  const lv = d.level ?? d.level_int, ct = String(d.casting_time || '').replace(/_/g, ' ');
+  const lv = SAN.num(d.level ?? d.level_int, 0, 9, 0), ct = String(d.casting_time || '').replace(/_/g, ' ');
   const spellTop = REF.kind !== 'spell' ? '' : `<div class="meta"><span class="k">Level</span><span>${lv ? ORD(lv) + ' level' : 'Cantrip'}${d.ritual ? ' · ritual' : ''}${d.concentration ? ' · concentration' : ''}</span>
     ${ct ? `<span class="k">Casting time</span><span>${esc(ct)}</span>` : ''}${d.range_text || d.range ? `<span class="k">Range</span><span>${esc(d.range_text || d.range)}</span>` : ''}${d.duration ? `<span class="k">Duration</span><span>${esc(d.duration)}</span>` : ''}</div>`;
   return `${back}${spellTop}${REF.kind === 'spell' ? o5SpellHTML(d) : o5ItemHTML(d)}
@@ -2131,7 +2358,7 @@ function refAdd(c){
   const d = REF.sel;
   if (REF.kind === 'spell'){
     const comps = [d.verbal && 'V', d.somatic && 'S', d.material && 'M'].filter(Boolean).join(',') || d.components || '';
-    const lv = d.level ?? d.level_int ?? 0;
+    const lv = SAN.num(d.level ?? d.level_int, 0, 9, 0);
     c.spells.push({id: slug(d.name + '-reference') + '-' + uid().slice(0, 3), name: d.name, level: lv, time: CAST_TIME(d.casting_time), range: d.range_text || (d.range ? d.range + ' ft.' : ''),
       duration: d.duration || '', concentration: !!d.concentration, ritual: !!d.ritual, components: comps, saveAtk: '--', source: 'Reference', ref: docLabel(d), alwaysPrepared: false, prepared: true,
       desc: [d.desc, d.higher_level && '**At higher levels.** ' + d.higher_level].filter(Boolean).join('\n\n'), notes: '', custom: true});
@@ -2230,28 +2457,28 @@ const UPCAST = (() => {
   const DT = 'acid|bludgeoning|cold|fire|force|lightning|necrotic|piercing|poison|psychic|radiant|slashing|thunder';
   const W2N = {one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10};
   const num = s => /^\d+$/.test(s) ? +s : W2N[String(s).toLowerCase()] || null;
-  const MOD = '(?:\\s*(?:\\+|plus)\\s*(your spellcasting (?:ability )?modifier|\\d+))?';
-  const clean = t => String(t || '').replace(/\*+/g, '').replace(/\s+/g, ' ');
+  const MOD = '(?:\\s*(?:\\+|plus)\\s*(your spellcasting (?:ability )?modifier|\\d{1,4}))?';
+  const clean = t => String(t || '').slice(0, 15000).replace(/\*+/g, '').replace(/\s+/g, ' ');   // capped: spell text is a few thousand characters
 
   /** The spell's main roll: damage or healing, with its dice and any flat or ability bonus. */
   function mainRoll(t){
     const cands = [];
     const push = (m, kind, nI, dI, bI, typeI) => m && cands.push({at: m.index, kind, n: +m[nI], d: +m[dI], bonus: m[bI] ? (/\d/.test(m[bI]) ? +m[bI] : 'mod') : 0, type: typeI ? (m[typeI] || '').toLowerCase() : ''});
-    push(t.match(new RegExp(`(\\d+)d(\\d+)${MOD}\\s+(${DT}) damage`, 'i')), 'damage', 1, 2, 3, 4);
-    push(t.match(new RegExp(`(${DT}) damage equal to (\\d+)d(\\d+)${MOD}`, 'i')), 'damage', 2, 3, 4, 1);
-    push(t.match(new RegExp(`regains?[^.]{0,60}?(?:equal to|of)\\s+(\\d+)d(\\d+)${MOD}`, 'i')), 'healing', 1, 2, 3);
-    push(t.match(new RegExp(`(\\d+)d(\\d+)${MOD}\\s+(?:hit points|healing)`, 'i')), 'healing', 1, 2, 3);
-    push(t.match(new RegExp(`(\\d+)d(\\d+)${MOD}\\s+temporary hit points`, 'i')), 'temporary HP', 1, 2, 3);
-    if (!cands.length){ const m = t.match(new RegExp(`(\\d+)d(\\d+)${MOD}\\s+damage`, 'i')); push(m, 'damage', 1, 2, 3); }
+    push(t.match(new RegExp(`(\\d{1,3})d(\\d{1,3})${MOD}\\s+(${DT}) damage`, 'i')), 'damage', 1, 2, 3, 4);
+    push(t.match(new RegExp(`(${DT}) damage equal to (\\d{1,3})d(\\d{1,3})${MOD}`, 'i')), 'damage', 2, 3, 4, 1);
+    push(t.match(new RegExp(`regains?[^.]{0,60}?(?:equal to|of)\\s+(\\d{1,3})d(\\d{1,3})${MOD}`, 'i')), 'healing', 1, 2, 3);
+    push(t.match(new RegExp(`(\\d{1,3})d(\\d{1,3})${MOD}\\s+(?:hit points|healing)`, 'i')), 'healing', 1, 2, 3);
+    push(t.match(new RegExp(`(\\d{1,3})d(\\d{1,3})${MOD}\\s+temporary hit points`, 'i')), 'temporary HP', 1, 2, 3);
+    if (!cands.length){ const m = t.match(new RegExp(`(\\d{1,3})d(\\d{1,3})${MOD}\\s+damage`, 'i')); push(m, 'damage', 1, 2, 3); }
     // Aid style: "hit point maximum and current hit points increase by 5"
-    if (!cands.length){ const m = t.match(/hit point maximum(?: and current hit points)? increases? by (\d+)/i); if (m) cands.push({at: m.index, kind: 'more max HP and current HP', n: 0, d: 0, bonus: +m[1], type: ''}); }
+    if (!cands.length){ const m = t.match(/hit point maximum(?: and current hit points)? increases? by (\d{1,4})/i); if (m) cands.push({at: m.index, kind: 'more max HP and current HP', n: 0, d: 0, bonus: +m[1], type: ''}); }
     // flat healing or temp HP ("gain 5 temporary hit points")
-    if (!cands.length){ const m = t.match(/(\d+) temporary hit points/i); if (m) cands.push({at: m.index, kind: 'temporary HP', n: 0, d: 0, bonus: +m[1], type: ''}); }
+    if (!cands.length){ const m = t.match(/(\d{1,4}) temporary hit points/i); if (m) cands.push({at: m.index, kind: 'temporary HP', n: 0, d: 0, bonus: +m[1], type: ''}); }
     return cands.sort((a, b) => a.at - b.at)[0] || null;
   }
   /** "1d8 for each slot level above 2nd", "2d4 for every two slot levels above 2nd", "5 for each slot level above 2nd". */
   function slotStep(t){
-    const m = t.match(/increases? by (?:an additional )?(\d+)(?:d(\d+))? for (?:each|every) (two |2 )?(?:spell )?(?:slot )?levels? above (?:the )?(\d)/i);
+    const m = t.match(/increases? by (?:an additional )?(\d{1,4})(?:d(\d{1,3}))? for (?:each|every) (two |2 )?(?:spell )?(?:slot )?levels? above (?:the )?(\d)/i);
     if (m) return {n: +m[1], d: m[2] ? +m[2] : 0, every: m[3] ? 2 : 1, above: +m[4]};
     return null;
   }
@@ -2263,13 +2490,13 @@ const UPCAST = (() => {
   }
   /** Base count for the thing that multiplies: "three glowing darts", "three rays". */
   function baseCount(t, noun){
-    const m = t.match(new RegExp(`\\b(one|two|three|four|five|\\d+) (?:[a-z]+ ){0,2}${noun}s?\\b`, 'i'));
+    const m = t.match(new RegExp(`\\b(one|two|three|four|five|\\d{1,4}) (?:[a-z]+ ){0,2}${noun}s?\\b`, 'i'));
     return m ? num(m[1]) : null;
   }
   /** Cantrips: dice at 5th/11th/17th character level, and Eldritch Blast style extra beams. */
   function cantripAt(t, lvl){
     const tier = lvl >= 17 ? 3 : lvl >= 11 ? 2 : lvl >= 5 ? 1 : 0;
-    const dice = t.match(/increases? by (\d+)d(\d+) when you reach (?:5th level|level 5|character level 5)/i);
+    const dice = t.match(/increases? by (\d{1,3})d(\d{1,3}) when you reach (?:5th level|level 5|character level 5)/i);
     const beams = /(two|2) beams at (?:5th level|level 5)/i.test(t);
     return {tier, diceStep: dice ? +dice[1] : 0, beams: beams ? tier + 1 : null};
   }
@@ -2385,7 +2612,9 @@ const PASTE = (() => {
     return out.flatMap(p => p.split(/(?<=[.!?])\s+(?=[A-Z][A-Za-z' ]{1,40}\.\s)/));
   }
 
+  const CAPLEN = 15000;   // real item and feature text is a few thousand characters; long input can't stall the patterns below
   function parseItem(text, knownName){
+    text = String(text || '').slice(0, CAPLEN);
     const paras = paragraphs(text);
     const res = {name: '', category: '', rarity: '', attunement: '', meta: [], desc: [], charges: null, actions: [], spells: [], reminders: []};
     // header lines: name, type line, and the item card's label/value pairs
@@ -2461,6 +2690,7 @@ const PASTE = (() => {
 
   /** A pasted feature: what kind of action it is and how often it can be used. */
   function parseFeature(text){
+    text = String(text || '').slice(0, CAPLEN);
     const lines = String(text || '').replace(/\r/g, '').split('\n').map(l => l.trim());
     let name = '';
     const first = lines.findIndex(Boolean);
@@ -2809,7 +3039,7 @@ function loadPdfjs(){
 /** Read one D&D Beyond PDF into {character, warnings}. */
 async function readDDB(file){
   const pdfjs = await loadPdfjs();
-  const task = pdfjs.getDocument({data: new Uint8Array(await file.arrayBuffer()), verbosity: 0});
+  const task = pdfjs.getDocument({data: new Uint8Array(await file.arrayBuffer()), verbosity: 0, isEvalSupported: false});
   const doc = await task.promise;
   try {
     const pages = [];
@@ -2836,12 +3066,13 @@ async function readSheets(files){
 let portraitTarget = null, jsonMode = null;
 $('#fileImg').addEventListener('change', e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f || !portraitTarget) return;
+  if (!/^image\/(png|jpeg|webp|gif|bmp|avif)$/.test(f.type)){ toast('Pick a PNG, JPEG, WebP or GIF picture', true); return; }   // never SVG; every picture is re-drawn below
   const img = new Image(), url = URL.createObjectURL(f);
   img.onload = () => {
     const sc = Math.min(1, 360 / Math.max(img.width, img.height));
     const cv = document.createElement('canvas'); cv.width = Math.round(img.width*sc); cv.height = Math.round(img.height*sc);
     cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
-    P[portraitTarget] = cv.toDataURL('image/jpeg', .85); savePortraits(); URL.revokeObjectURL(url); renderAll();
+    const u = cv.toDataURL('image/jpeg', .85); if (!SAN.okPic(u)){ toast('That picture is too large', true); URL.revokeObjectURL(url); return; } P[portraitTarget] = u; savePortraits(); URL.revokeObjectURL(url); renderAll();
   };
   img.onerror = () => toast('That file could not be read as an image', true);
   img.src = url;
@@ -3083,16 +3314,16 @@ document.addEventListener('click', e => {
       const name = ($('#ncName') && $('#ncName').value.trim()) || 'New campaign';
       const st = emptyState(name), img = {};
       document.querySelectorAll('[data-pick]:checked').forEach(el => { const o = UI._others[+el.dataset.pick]; const x = freshCopy(o.c); x.id = uniqueId(st, x.id);
-        st.characters.push(x); const pimg = lsGet(kImg(o.camp.id), {})[o.c.id]; if (pimg) img[x.id] = pimg; });
+        st.characters.push(x); const pimg = picOf(loadImgs(o.camp.id), o.c.id); if (pimg) img[x.id] = pimg; });
       if (VIEW === 'party') flushSave();
       openCampaign(createCampaign(st, img)); toast(`Created ${esc(name)}`); break; }
     case 'camprename': campRenameModal(d.id); break;
     case 'docamprename': { const e = campById(d.id), nm = $('#pname').value.trim() || e.name; e.name = nm;
-      const st = lsGet(kState(d.id), null); if (st){ st.name = nm; lsSet(kState(d.id), st); } if (S && IDX.current === d.id) S.name = nm;
+      const st = loadState(d.id); if (st){ st.name = nm; lsSet(kState(d.id), st); } if (S && IDX.current === d.id) S.name = nm;
       saveIndex(); closeModal(); renderAll(); break; }
-    case 'campdup': { const e = campById(d.id); const st = lsGet(kState(d.id), null); if (!st) break; st.name = e.name + ' (copy)';
-      createCampaign(st, lsGet(kImg(d.id), {})); toast('Duplicated'); renderAll(); break; }
-    case 'campexport': { const e = campById(d.id); download(`${slug(e.name)}-${new Date().toISOString().slice(0,10)}.json`, JSON.stringify({campaign: lsGet(kState(d.id), null), portraits: lsGet(kImg(d.id), {})}, null, 1)); break; }
+    case 'campdup': { const e = campById(d.id); const st = loadState(d.id); if (!st) break; st.name = e.name + ' (copy)';
+      createCampaign(st, loadImgs(d.id)); toast('Duplicated'); renderAll(); break; }
+    case 'campexport': { const e = campById(d.id); download(`${slug(e.name)}-${new Date().toISOString().slice(0,10)}.json`, JSON.stringify({campaign: loadState(d.id), portraits: loadImgs(d.id)}, null, 1)); break; }
     case 'camparch': { const e = campById(d.id); e.archived = !e.archived; saveIndex(); renderAll(); break; }
     case 'campdel': { const e = campById(d.id); e.deleted = true; if (IDX.current === d.id) IDX.current = null; saveIndex(); renderAll(); toast(`${esc(e.name)} moved to Recently deleted`); break; }
     case 'camprestore': { const e = campById(d.id); e.deleted = false; saveIndex(); renderAll(); break; }
@@ -3102,7 +3333,7 @@ document.addEventListener('click', e => {
       IDX.list = IDX.list.filter(x => x.id !== d.id); saveIndex(); closeModal(); renderAll(); break; }
     case 'homedata': homeDataModal(); break;
     case 'exportall': download(`party-manager-everything-${new Date().toISOString().slice(0,10)}.json`,
-      JSON.stringify({everything: IDX.list.filter(e => !e.deleted).map(e => ({campaign: lsGet(kState(e.id), null), portraits: lsGet(kImg(e.id), {})}))}, null, 1)); break;
+      JSON.stringify({everything: IDX.list.filter(e => !e.deleted).map(e => ({campaign: loadState(e.id), portraits: loadImgs(e.id)}))}, null, 1)); break;
     case 'importcamp': jsonMode = 'importcamp'; $('#fileJson').click(); break;
     /* --- characters --- */
     case 'addchar': addCharModal(); break;
@@ -3132,13 +3363,13 @@ document.addEventListener('click', e => {
       break; }
     case 'docopyin': { const picks = [...document.querySelectorAll('[data-pick]:checked')].map(el => UI._others[+el.dataset.pick]);
       if (!picks.length){ toast('Tick at least one character'); break; } closeModal();
-      mutate(() => picks.forEach(o => { const x = freshCopy(o.c); x.id = uniqueId(S, x.id); S.characters.push(x); const pimg = lsGet(kImg(o.camp.id), {})[o.c.id]; if (pimg) P[x.id] = pimg; }));
+      mutate(() => picks.forEach(o => { const x = freshCopy(o.c); x.id = uniqueId(S, x.id); S.characters.push(x); const pimg = picOf(loadImgs(o.camp.id), o.c.id); if (pimg) P[x.id] = pimg; }));
       savePortraits(); toast(`Copied ${picks.length} character${picks.length > 1 ? 's' : ''}`); break; }
-    case 'copyout': { const tid = $('#copyTo').value, st = lsGet(kState(tid), null); if (!st) break;
+    case 'copyout': { const tid = $('#copyTo').value, st = loadState(tid); if (!st) break;
       flushSave(); const dupName = st.characters.some(o => o.name === c.name);
       const x = freshCopy(c); x.id = uniqueId(st, x.id); st.characters.push(x); lsSet(kState(tid), st);
       if (dupName) toast(`${esc(campById(tid).name)} already had a ${esc(c.name)}: added a second copy (remove one from that party if unwanted)`, true);
-      if (P[c.id]){ const img = lsGet(kImg(tid), {}); img[x.id] = P[c.id]; lsSet(kImg(tid), img); }
+      if (picOf(P, c.id)){ const img = loadImgs(tid); img[x.id] = P[c.id]; lsSet(kImg(tid), img); }
       const e = campById(tid); e.updated = Date.now(); saveIndex(); closeModal(); toast(`Copied ${esc(c.name)} to ${esc(e.name)}`); break; }
     case 'removechar': closeModal(); mutate(() => S.characters = S.characters.filter(x => x.id !== d.cid)); toast(`${esc(c.name)} removed (Undo to restore)`); break;
 

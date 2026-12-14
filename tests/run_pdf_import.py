@@ -28,7 +28,7 @@ with sync_playwright() as pw:
     ctx = b.new_context(viewport={'width': 1600, 'height': 1000})
     ctx.route('https://cdn.jsdelivr.net/npm/pdfjs-dist@*/build/*', serve_pdfjs)
     ctx.route('https://api.open5e.com/**', lambda r: r.abort())
-    ctx.add_init_script("localStorage.setItem('dev_mnzpm_online_v1', JSON.stringify({ok: false, at: '2026-01-01T00:00:00Z'}))")
+    ctx.add_init_script("localStorage.setItem('partymgr_dev_online_v1', JSON.stringify({ok: false, at: '2026-01-01T00:00:00Z'}))")
     pg = ctx.new_page(); errors = []
     pg.on('pageerror', lambda e: errors.append(str(e)))
     pg.goto((ROOT / 'dev' / 'index.html').as_uri()); pg.wait_for_timeout(300)

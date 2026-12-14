@@ -41,23 +41,44 @@ Everything you enter stays on this device: there are no accounts, and the app se
 
 The same approach as the Encounter Tracker (v1.124–v1.125). `tests/run_privacy.py` records every request the page makes and checks all of the above.
 
-Everything is stored in your browser (`localStorage`). Use **Backup & import → Export everything** now and then: browser storage can be cleared.
+Everything is stored in your browser (`localStorage`), under this app's own `partymgr_` prefix (`partymgr_dev_` for the dev copy). Use **Backup & import → Export everything** now and then: browser storage can be cleared.
+
+## Security
+
+Version 0.15.0 is a security release, from the December 2026 audit of the Encounter Tracker.
+
+- **Nothing from outside becomes markup.** Everything read from browser storage, a campaign or character file, a D&D Beyond PDF, pasted text or Open5e is rebuilt into the app's own shape first:
+  - numbers are numbers in range
+  - fixed choices are checked against their lists
+  - ids may only hold letters, digits, `-` and `_`
+  - text is text, with a generous length cap
+  - `__proto__` / `constructor` keys are dropped
+  - portraits must be base64 PNG, JPEG, WebP or GIF; a picked picture is always re-drawn, and SVG is refused
+- **A browser lockdown.** A Content Security Policy lets the page run only its own script (by fingerprint) and pdf.js from its one jsDelivr path, and fetch only Open5e and that reader. `tools/build.py` fills the fingerprint in on every build, and `tools/csp.py --check` confirms it.
+- **Its own storage.** Every `mitznsimz-cpu.github.io` app shares one address and so one browser storage. This app keeps to `partymgr_` keys. It moves its pre-0.15.0 `mnzpm_` keys there once, and never reads, writes or clears the Encounter Tracker's keys.
+- **Long input is capped** before the text readers run, and Open5e replies are used only from Open5e's own API.
+
+`tests/run_security.py` puts hostile values into every stored field and every way in, opens every view with the policy on and off, and checks that nothing becomes markup, runs or reaches another site. It also loads storage saved by the live v0.14.0 build (`tests/fixtures/live_storage_v0.14.0.json`) and checks that it saves back unchanged.
 
 ## Repository layout
 
 | Path | What it is |
 |---|---|
 | `index.html` | The app, production build. This is what GitHub Pages serves. |
-| `dev/index.html` | Dev build: same app, separate storage (`dev_` namespace) so testing never touches real data. |
+| `dev/index.html` | Dev build: same app, separate storage (`partymgr_dev_` prefix) so testing never touches real data. |
 | `src/party_manager.html` | Source. Edit this, then build. |
-| `tools/build.py` | Builds `index.html` and `dev/index.html` from the source. |
+| `tools/build.py` | Builds `index.html` and `dev/index.html` from the source, and fills in the security policy's script fingerprint. |
+| `tools/csp.py` | Computes and checks the Content Security Policy fingerprint (`--check index.html dev/index.html`). |
+| `tools/make_live_fixture.py` | Captures storage saved by a live build, for the existing-data test. |
 | `tools/ddb_harness.mjs` | Runs the app's D&D Beyond parser on PDFs from the command line (development). |
 | `tools/ddb_tables.py` | Older reference parser for D&D Beyond PDF text. |
 | `tests/run_paste_reader.mjs` | Unit checks for the paste reader, run with node against `tests/fixtures/pasted/` (invented items). |
+| `tests/run_security.py` | Security checks: hostile input everywhere, prototype pollution, the security policy, existing data, rosters, the storage move. |
 | `tests/run_privacy.py` | Privacy checks: nothing is fetched until you agree; one-off lookups; the PDF reader asks; fonts built in; the journal stays on screen. |
 | `tests/run_e2e.py` | End-to-end browser tests (Playwright + Chrome) against an anonymised test party. |
 | `tests/run_pdf_import.py` | Browser test of PDF import, using your own sheets in `private/sheets/` (skipped if there are none). |
 | `tests/fixtures/party.json` | The anonymised test party. |
+| `tests/fixtures/live_storage_v0.14.0.json` | Storage saved by the live v0.14.0 build (the test party), to prove old data still loads. |
 | `assets/` | The app icon (also embedded in the HTML). |
 | `private/` | Git-ignored: your own party files, sheets and seeded builds. |
 
@@ -67,7 +88,10 @@ Everything is stored in your browser (`localStorage`). Use **Backup & import →
 python3 tools/build.py          # writes index.html and dev/index.html
 python3 tests/run_e2e.py        # needs: pip install playwright, and Chrome
 python3 tests/run_privacy.py
+python3 tests/run_security.py
+python3 tools/csp.py --check index.html dev/index.html
 node tests/run_paste_reader.mjs
+node tests/run_upcast.mjs
 ```
 
 A private build with your own party embedded as starter data:
