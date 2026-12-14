@@ -39,14 +39,15 @@ FIGHTER, ROGUE, BARD, CLERIC = 'brand-ashcroft', 'lira-swiftwind', 'tilly-merrow
 
 with sync_playwright() as pw:
     b = pw.chromium.launch(executable_path=os.environ.get('CHROME', '/usr/bin/google-chrome'), args=['--no-sandbox'])
-    errors = []
+    errors = []; refused = []   # the security policy is on throughout: nothing the app does may be refused
 
     def page(width=1600, height=1000):
         ctx = b.new_context(viewport={'width': width, 'height': height}, accept_downloads=True)
         # these checks are about table play: lookups are agreed to up front (tests/run_privacy.py covers asking)
-        ctx.add_init_script("for (const ns of ['', 'dev_']) localStorage.setItem(ns + 'mnzpm_online_v1', JSON.stringify({ok: true, at: '2026-01-01T00:00:00Z'}))")
+        ctx.add_init_script("for (const ns of ['partymgr_', 'partymgr_dev_']) localStorage.setItem(ns + 'online_v1', JSON.stringify({ok: true, at: '2026-01-01T00:00:00Z'}))")
         pg = ctx.new_page()
         pg.on('pageerror', lambda e: errors.append(str(e)))
+        pg.on('console', lambda m: refused.append(m.text) if 'Content Security Policy' in m.text or 'Refused to' in m.text else None)
         pg.route('https://api.open5e.com/**', lambda r: r.abort())
         return pg
     ev = lambda pg, js: pg.evaluate(js)
@@ -160,11 +161,11 @@ with sync_playwright() as pw:
         else: route.fulfill(json={"count": 0, "results": []})
     pg.unroute('https://api.open5e.com/**'); pg.route('https://api.open5e.com/**', fake_open5e)
     ev(pg, f"UI.open['{ROGUE}'] = true; UI.collapsed['{ROGUE}:inventory'] = false; renderAll()")
-    pg.click(f'.card[data-cid="{ROGUE}"] .sb .nm[data-iid="lucky-picks"]'); pg.wait_for_function("!document.getElementById('modal').textContent.includes('Looking up')")
+    pg.click(f'.card[data-cid="{ROGUE}"] .sb .nm[data-iid="lucky-picks"]'); pg.wait_for_function("() => !document.getElementById('modal').textContent.includes('Looking up')")
     txt = pg.inner_text('#modal')
     check('homebrew item does not pick up another item\'s rules', 'vial of Acid' not in txt and 'Not found on Open5e' in txt, txt[:200])
     pg.keyboard.press('Escape')
-    pg.click(f'.card[data-cid="{ROGUE}"] .sb .nm[data-iid="ring-of-protection"]'); pg.wait_for_function("!document.getElementById('modal').textContent.includes('Looking up')")
+    pg.click(f'.card[data-cid="{ROGUE}"] .sb .nm[data-iid="ring-of-protection"]'); pg.wait_for_function("() => !document.getElementById('modal').textContent.includes('Looking up')")
     check('a real SRD item still gets its description', '+1 bonus to AC' in pg.inner_text('#modal'))
     pg.keyboard.press('Escape')
     pg.unroute('https://api.open5e.com/**'); pg.route('https://api.open5e.com/**', lambda r: r.abort())
@@ -173,7 +174,7 @@ with sync_playwright() as pw:
     # ---- paste from D&D Beyond: item text read into charges, actions and spells; the full text is always kept
     PASTED = ROOT / 'tests' / 'fixtures' / 'pasted'
     def paste_item(cid, iid, fixture):
-        ev(pg, f"closeModal(); itemModal('{cid}', '{iid}')"); pg.wait_for_function("!document.getElementById('modal').textContent.includes('Looking up')")
+        ev(pg, f"closeModal(); itemModal('{cid}', '{iid}')"); pg.wait_for_function("() => !document.getElementById('modal').textContent.includes('Looking up')")
         pg.click('#modal [data-act="pasteitem"] >> nth=0'); pg.wait_for_selector('#pasteText')
         pg.fill('#pasteText', (PASTED / fixture).read_text()); pg.click('#modal [data-act="pasteread"]'); pg.wait_for_selector('#modal [data-act="pasteapply"]')
         found = pg.inner_text('#modal'); pg.click('#modal [data-act="pasteapply"]'); pg.wait_for_timeout(100)
@@ -330,7 +331,7 @@ with sync_playwright() as pw:
     pg.unroute('https://api.open5e.com/**'); pg.route('https://api.open5e.com/**', lambda r: r.fulfill(json=HWTXT) if 'Healing' in r.request.url else r.fulfill(json={"count": 0, "results": []}))
     ev(pg, "O5 = {}"); hw = ev(pg, f"charById('{BARD}').spells.find(s => s.name === 'Healing Word').id")
     cha = ev(pg, f"charById('{BARD}').abilities.cha.mod")
-    ev(pg, f"spellModal('{BARD}', '{hw}')"); pg.wait_for_function("document.getElementById('modal').textContent.includes('3d4')")
+    ev(pg, f"spellModal('{BARD}', '{hw}')"); pg.wait_for_function("() => document.getElementById('modal').textContent.includes('3d4')")
     rows = pg.inner_text('#modal')
     check('spell pop-up works out each slot level', f'1d4 + {cha} healing' in rows and f'3d4 + {cha} healing' in rows and f'4d4 + {cha} healing' in rows, rows[:400])
     used3 = ev(pg, f"charById('{BARD}').spellSlots.find(s => s.level === 3).used")
@@ -418,6 +419,7 @@ with sync_playwright() as pw:
     pg.context.close()
 
     check('no page errors', not errors, errors[:3])
+    check('the security policy refused nothing on any screen', not refused, refused[:3])
     b.close()
 
 failed = [r for r in results if not r[1]]

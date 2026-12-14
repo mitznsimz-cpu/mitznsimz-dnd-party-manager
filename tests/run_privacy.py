@@ -47,7 +47,7 @@ with sync_playwright() as pw:
         ctx.route('https://api.open5e.com/**', lambda r: r.fulfill(json=SPELL if 'Healing' in r.request.url else EMPTY))
         ctx.route('https://cdn.jsdelivr.net/**', lambda r: r.fulfill(status=404, body=''))
         if consent is not None:
-            ctx.add_init_script(f"for (const ns of ['', 'dev_']) localStorage.setItem(ns + 'mnzpm_online_v1', JSON.stringify({{ok: {str(consent).lower()}, at: '2026-01-01T00:00:00Z'}}))")
+            ctx.add_init_script(f"for (const ns of ['partymgr_', 'partymgr_dev_']) localStorage.setItem(ns + 'online_v1', JSON.stringify({{ok: {str(consent).lower()}, at: '2026-01-01T00:00:00Z'}}))")
         pg = ctx.new_page(); errs = []
         pg.on('pageerror', lambda e: errs.append(str(e)))
         return ctx, pg, outside, errs
@@ -85,7 +85,7 @@ with sync_playwright() as pw:
     pg.evaluate(f"spellModal('{BARD}', '{hw}')"); pg.wait_for_timeout(400)
     check('a spell pop-up fetches nothing and says why', o5(out) == [] and 'Online lookups are off' in pg.inner_text('#modal'), (out, pg.inner_text('#modal')[:200]))
     check('it still works out the cast rows from the sheet', 'Cast at' in pg.inner_text('#modal'))
-    pg.click('#modal [data-act="o5once"]'); pg.wait_for_function("document.getElementById('modal').textContent.includes('Open5e · srd-2014')", timeout=5000)
+    pg.click('#modal [data-act="o5once"]'); pg.wait_for_function("() => document.getElementById('modal').textContent.includes('Open5e · srd-2014')", timeout=5000)
     check('"just this once" fetches that lookup only', len(o5(out)) >= 1 and consent(pg) is False, out)
     n = len(o5(out))
     it = pg.evaluate(f"charById('{FIGHTER}').inventory[0].id")
